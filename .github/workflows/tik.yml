@@ -2,6 +2,8 @@
 # APP_ZIP_URL: secret containing a direct HTTPS download link to TikTok-Telegram-Bot.zip
 # The original bot ZIP already contains every helper this workflow needs
 # All other bot and R2 secrets keep their existing names
+# TIKCDN_TOKEN must be able to create public repositories and manage their Pages (tikcdn2, tikcdn3, ...)
+# INTYT_DNS_TOKEN: int.yt DNS panel API token, used to add the CNAME for each new TikCDN repository
 # force_reimport refreshes application code only, queue state is preserved
 
 name: TikTok Telegram Bot
@@ -188,7 +190,7 @@ jobs:
               refresh = os.getenv('FORCE_REIMPORT','false') == 'true'
               required = ('bot.py','worker.py','state.py','common.py','backup.py',
                           'workflow_tools.py','requirements.txt','i18n.py','sound_browser.py','video_compression.py','broadcasts.py','dependency_updates.py','metadata_files.py','metadata_formats.py',
-                          'telegram_logs.py','crash_reports.py','telegram_api.py','local_api.py','download_mirrors.py')
+                          'telegram_logs.py','crash_reports.py','telegram_api.py','local_api.py','download_mirrors.py','int_dns.py')
               cache_complete = all((app/name).is_file() and not (app/name).is_symlink()
                                    for name in required)
               legacy = (app/'compression.py').exists() or (app/'compression.py').is_symlink()
@@ -399,6 +401,7 @@ jobs:
           TIKTOK_COOKIES_BASE64: ${{ secrets.TIKTOK_COOKIES_BASE64 }}
           TIKCDN_TOKEN: ${{ secrets.TIKCDN_TOKEN }}
           TIKCDN_BRANCH: ${{ vars.TIKCDN_BRANCH }}
+          INTYT_DNS_TOKEN: ${{ secrets.INTYT_DNS_TOKEN }}
         run: |
           # Missing optional secrets are empty strings in GitHub Actions
           export QUEUE_BYPASS_USER_ID="${QUEUE_BYPASS_USER_ID:-0}"
