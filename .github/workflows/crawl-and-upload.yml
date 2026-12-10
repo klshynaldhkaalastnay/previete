@@ -203,8 +203,8 @@ jobs:
         id: crawl
         timeout-minutes: 335
         env:
-          IA_EMAIL: ${{ secrets.IA_EMAIL }}
-          IA_PASSWORD: ${{ secrets.IA_PASSWORD }}
+          IA_EMAIL: ${{ secrets.IA_GRAB_EMAIL }}
+          IA_PASSWORD: ${{ secrets.IA_GRAB_PASSWORD }}
           URLS: ${{ inputs.url }}
           IGSETS: ${{ inputs.igsets }}
           CONCURRENCY: ${{ inputs.concurrency }}
