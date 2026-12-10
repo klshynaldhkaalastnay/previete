@@ -1,0 +1,382 @@
+name: Crawl and upload to archive.org
+
+# Crawls a site with grab-site (https://github.com/goodvids56/grab-site-rust)
+# and uploads the WARCs, meta WARC and CDX to an archive.org item as the crawl
+# goes.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   IA_GRAB_EMAIL     your archive.org account's email address
+#   IA_GRAB_PASSWORD  its password
+#
+# Caching:
+#   1. The grab-site binaries, keyed by the upstream commit they were built
+#      from, so they are only compiled when grab-site changes.
+#   2. Rust dependencies and build output (Swatinem/rust-cache), so that a
+#      rebuild after an upstream change is quick.
+#   3. The crawl's state (URL queue, duplicate page database, control files).
+#      A crawl that is still going near the end of the time limit is stopped
+#      gracefully, its state is cached, and (with auto_continue) the workflow
+#      starts itself again to resume the crawl from that cache. WARCs are
+#      deleted once uploaded, so the cached state stays small.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'URL(s) to crawl, separated by spaces'
+        required: true
+        type: string
+      crawl_name:
+        description: 'Name for this crawl, used to find its saved state (default: from the first URL). Reuse it to resume a crawl.'
+        required: false
+        default: ''
+        type: string
+      igsets:
+        description: 'Extra ignore sets, comma-separated (e.g. forums,mediawiki)'
+        required: false
+        default: ''
+        type: string
+      concurrency:
+        description: 'Parallel connections'
+        required: false
+        default: '2'
+        type: string
+      delay:
+        description: 'Delay between requests in ms, NUM or MIN-MAX'
+        required: false
+        default: '0'
+        type: string
+      ia_item:
+        description: 'archive.org item (default: web-crawl-{domain}-{datetime})'
+        required: false
+        default: ''
+        type: string
+      ia_collection:
+        description: 'archive.org collection (default: opensource_media)'
+        required: false
+        default: ''
+        type: string
+      extra_args:
+        description: 'Other grab-site options, shell-quoted (e.g. --no-offsite-links --level=3 --ia-derive)'
+        required: false
+        default: ''
+        type: string
+      crawl_minutes:
+        description: 'Minutes to crawl in this run before stopping to save state (max 300)'
+        required: false
+        default: '300'
+        type: string
+      auto_continue:
+        description: 'If the crawl is not finished, start another run that resumes it'
+        required: false
+        default: true
+        type: boolean
+      fresh:
+        description: 'Ignore saved state for this crawl name and start over'
+        required: false
+        default: false
+        type: boolean
+      grab_site_ref:
+        description: 'grab-site-rust branch, tag or commit to build'
+        required: false
+        default: 'master'
+        type: string
+
+permissions:
+  contents: read
+  actions: write # to delete old crawl-state caches and start the next run
+
+# One run at a time per crawl, so two runs never share one crawl state.
+concurrency:
+  group: crawl-${{ inputs.crawl_name || inputs.url }}
+  cancel-in-progress: false
+
+env:
+  GRAB_SITE_REPO: goodvids56/grab-site-rust
+  CRAWL_DIR: ${{ github.workspace }}/crawl
+  GS_BIN: ${{ github.workspace }}/.grab-site/bin
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Check inputs and secrets
+        id: setup
+        env:
+          URLS: ${{ inputs.url }}
+          CRAWL_NAME: ${{ inputs.crawl_name }}
+          CRAWL_MINUTES: ${{ inputs.crawl_minutes }}
+          GS_REF: ${{ inputs.grab_site_ref }}
+          HAVE_EMAIL: ${{ secrets.IA_GRAB_EMAIL != '' }}
+          HAVE_PASSWORD: ${{ secrets.IA_GRAB_PASSWORD != '' }}
+        run: |
+          if [ "$HAVE_EMAIL" != true ] || [ "$HAVE_PASSWORD" != true ]; then
+            echo "::error::Set the IA_GRAB_EMAIL and IA_GRAB_PASSWORD repository secrets"
+            exit 1
+          fi
+          if ! [[ $CRAWL_MINUTES =~ ^[0-9]+$ ]] || [ "$CRAWL_MINUTES" -lt 1 ] || [ "$CRAWL_MINUTES" -gt 300 ]; then
+            echo "::error::crawl_minutes must be a whole number from 1 to 300"
+            exit 1
+          fi
+          # A cache-key-safe name for the crawl.
+          name=${CRAWL_NAME:-$(printf '%s' "${URLS%% *}" | sed -E 's#^[a-zA-Z]+://##; s#/+$##')}
+          # No "--" and no leading or trailing "-": the cache keys use "--" to end the name.
+          slug=$(printf '%s' "$name" | cut -c1-80 | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
+          if [ -z "$slug" ]; then
+            echo "::error::Cannot make a crawl name from '$name'; set crawl_name"
+            exit 1
+          fi
+          echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          echo "Crawl name: $slug"
+
+          # The upstream commit to build, for the binary cache key.
+          sha=$(git ls-remote "https://github.com/$GRAB_SITE_REPO" "$GS_REF" "refs/heads/$GS_REF" "refs/tags/$GS_REF" | head -n 1 | cut -f1)
+          if [ -z "$sha" ]; then
+            if [[ $GS_REF =~ ^[0-9a-f]{40}$ ]]; then
+              sha=$GS_REF
+            else
+              echo "::error::No branch or tag '$GS_REF' in $GRAB_SITE_REPO (give a full commit id for a commit)"
+              exit 1
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "grab-site commit: $sha"
+
+      # ---- grab-site binaries (cached per upstream commit) ----
+
+      - name: Restore grab-site binaries
+        id: bin-cache
+        uses: actions/cache@main
+        with:
+          path: .grab-site/bin
+          key: grab-site-bin-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.sha }}
+
+      - name: Check out grab-site-rust
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@main
+        with:
+          repository: ${{ env.GRAB_SITE_REPO }}
+          ref: ${{ steps.setup.outputs.sha }}
+          path: grab-site-src
+          persist-credentials: false
+
+      - name: Install Rust
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust build
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@master
+        with:
+          workspaces: grab-site-src
+          shared-key: grab-site
+
+      - name: Build grab-site
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        working-directory: grab-site-src
+        run: |
+          cargo build --release --locked --bin grab-site --bin gs-server --bin gs-dump-urls --bin gs-ia-upload
+          mkdir -p "$GS_BIN"
+          cp target/release/grab-site target/release/gs-server target/release/gs-dump-urls target/release/gs-ia-upload "$GS_BIN/"
+
+      - name: Put grab-site on PATH
+        run: |
+          echo "$GS_BIN" >> "$GITHUB_PATH"
+          "$GS_BIN/grab-site" --version
+
+      # ---- crawl state (cached between runs of the same crawl) ----
+
+      - name: Restore crawl state
+        id: state-restore
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@main
+        with:
+          path: crawl
+          key: crawl-${{ steps.setup.outputs.slug }}--${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            crawl-${{ steps.setup.outputs.slug }}--
+
+      - name: Crawl and upload
+        id: crawl
+        timeout-minutes: 335
+        env:
+          IA_EMAIL: ${{ secrets.IA_GRAB_EMAIL }}
+          IA_PASSWORD: ${{ secrets.IA_GRAB_PASSWORD }}
+          URLS: ${{ inputs.url }}
+          IGSETS: ${{ inputs.igsets }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          DELAY: ${{ inputs.delay }}
+          IA_ITEM: ${{ inputs.ia_item }}
+          IA_COLLECTION: ${{ inputs.ia_collection }}
+          EXTRA_ARGS: ${{ inputs.extra_args }}
+          CRAWL_MINUTES: ${{ inputs.crawl_minutes }}
+        run: |
+          # Not -e: grab-site exits nonzero whenever some URLs failed.
+          set +e -uo pipefail
+
+          # The dashboard server; grab-site reports to it and it keeps the log quiet.
+          gs-server > gs-server.log 2>&1 &
+
+          args=(
+            --dir="$CRAWL_DIR"
+            --concurrency="$CONCURRENCY"
+            --delay="$DELAY"
+            --upload-to-ia
+            --ia-delete-after-upload
+          )
+          # Smaller WARCs than the 5 GiB default, so less waits on disk to be uploaded.
+          [[ $EXTRA_ARGS == *--warc-max-size* ]] || args+=(--warc-max-size=1073741824)
+          [ -n "$IGSETS" ] && args+=(--igsets="$IGSETS")
+          [ -n "$IA_ITEM" ] && args+=(--ia-item="$IA_ITEM")
+          [ -n "$IA_COLLECTION" ] && args+=(--ia-collection="$IA_COLLECTION")
+          if [ -n "$EXTRA_ARGS" ]; then
+            # Split like a shell command line, without running it through eval.
+            mapfile -d '' extra < <(printf '%s' "$EXTRA_ARGS" | xargs -r printf '%s\0')
+            args+=("${extra[@]}")
+          fi
+
+          if [ -f "$CRAWL_DIR/wpull.db" ]; then
+            echo "Resuming the saved crawl"
+            args+=(--resume)
+          else
+            echo "Starting a new crawl"
+            rm -rf "$CRAWL_DIR"
+            read -ra urls <<< "$URLS"
+            args+=("${urls[@]}")
+          fi
+
+          grab-site "${args[@]}" > >(tee -a crawl-output.log) 2>&1 &
+          gs_pid=$!
+
+          # Stop gracefully at the time limit (current downloads finish, the
+          # open WARC is closed and uploaded). If it still runs 30 minutes
+          # later, stop it now; --resume fetches the unfinished URLs again and
+          # uploads what was missed.
+          (
+            sleep $((CRAWL_MINUTES * 60))
+            if kill -0 "$gs_pid" 2>/dev/null; then
+              echo "::notice::Time limit of $CRAWL_MINUTES minutes reached; stopping the crawl gracefully"
+              touch "$CRAWL_DIR/stop"
+              sleep 1800
+              kill -TERM "$gs_pid" 2>/dev/null && echo "::warning::grab-site did not stop in time; sent SIGTERM"
+            fi
+          ) &
+          watcher=$!
+
+          wait "$gs_pid"
+          code=$?
+          kill "$watcher" 2>/dev/null
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          echo "grab-site exited with code $code"
+
+          if [ ! -f "$CRAWL_DIR/wpull.db" ]; then
+            echo "::error::grab-site did not start a crawl (see the log above)"
+            exit 1
+          fi
+
+          # Finished when nothing is left in the queue.
+          left=$(( $(gs-dump-urls "$CRAWL_DIR/wpull.db" todo | wc -l) + $(gs-dump-urls "$CRAWL_DIR/wpull.db" in_progress | wc -l) ))
+          echo "URLs left in the queue: $left"
+          if [ "$left" -eq 0 ]; then
+            echo "finished=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "finished=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -f "$CRAWL_DIR/ia_item" ]; then
+            item=$(cat "$CRAWL_DIR/ia_item")
+            echo "item=$item" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Codes 3-8 mean some URLs failed (network, TLS, HTTP errors), which
+          # is normal for a crawl. 1 means uploads to archive.org failed.
+          if grep -q "could not be uploaded to archive.org" crawl-output.log; then
+            echo "uploads_failed=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Some files could not be uploaded; they are kept in the crawl state and retried on resume"
+          fi
+          exit 0
+
+      - name: Save crawl state
+        if: always() && (steps.crawl.outputs.finished == 'false' || steps.crawl.outputs.uploads_failed == 'true')
+        uses: actions/cache/save@main
+        with:
+          path: crawl
+          key: crawl-${{ steps.setup.outputs.slug }}--${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Delete older crawl-state caches
+        if: always() && steps.crawl.outputs.finished != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: crawl-${{ steps.setup.outputs.slug }}--
+          KEEP: ${{ (steps.crawl.outputs.finished == 'false' || steps.crawl.outputs.uploads_failed == 'true') && format('crawl-{0}--{1}-{2}', steps.setup.outputs.slug, github.run_id, github.run_attempt) || '' }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$PREFIX" --limit 100 --json id,key \
+            --jq ".[] | select(.key != \"$KEEP\") | .id" |
+          while read -r id; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true
+          done
+
+      - name: Upload crawl log
+        if: always()
+        uses: actions/upload-artifact@main
+        with:
+          name: crawl-log-${{ steps.setup.outputs.slug }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            crawl-output.log
+            crawl/ia_uploaded
+            crawl/ignores
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Summary
+        if: always() && steps.crawl.outputs.finished != ''
+        env:
+          FINISHED: ${{ steps.crawl.outputs.finished }}
+          ITEM: ${{ steps.crawl.outputs.item }}
+          CODE: ${{ steps.crawl.outputs.exit_code }}
+          SLUG: ${{ steps.setup.outputs.slug }}
+        run: |
+          {
+            echo "## Crawl \`$SLUG\`"
+            if [ "$FINISHED" = true ]; then echo "Finished."; else echo "Not finished yet; state saved for the next run."; fi
+            echo
+            echo "grab-site exit code: $CODE"
+            if [ -n "$ITEM" ]; then echo "archive.org item: https://archive.org/details/$ITEM"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start the next run to resume the crawl
+        if: steps.crawl.outputs.finished == 'false' && inputs.auto_continue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLUG: ${{ steps.setup.outputs.slug }}
+          URLS: ${{ inputs.url }}
+          IGSETS: ${{ inputs.igsets }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          DELAY: ${{ inputs.delay }}
+          IA_ITEM: ${{ inputs.ia_item }}
+          IA_COLLECTION: ${{ inputs.ia_collection }}
+          EXTRA_ARGS: ${{ inputs.extra_args }}
+          CRAWL_MINUTES: ${{ inputs.crawl_minutes }}
+          GS_REF: ${{ inputs.grab_site_ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          # workflow_ref looks like owner/repo/.github/workflows/file.yml@refs/heads/branch
+          wf_path=${WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
+          wf_path=${wf_path%@*}
+          gh workflow run "$(basename "$wf_path")" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f url="$URLS" \
+            -f crawl_name="$SLUG" \
+            -f igsets="$IGSETS" \
+            -f concurrency="$CONCURRENCY" \
+            -f delay="$DELAY" \
+            -f ia_item="$IA_ITEM" \
+            -f ia_collection="$IA_COLLECTION" \
+            -f extra_args="$EXTRA_ARGS" \
+            -f crawl_minutes="$CRAWL_MINUTES" \
+            -f auto_continue=true \
+            -f fresh=false \
+            -f grab_site_ref="$GS_REF"
+          echo "::notice::Started the next run to resume crawl $SLUG"
